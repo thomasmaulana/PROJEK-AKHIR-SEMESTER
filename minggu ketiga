@@ -1,0 +1,216 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+import re
+from dataclasses import dataclass
+from typing import List, Tuple
+
+from PIL import Image, UnidentifiedImageError
+
+from scanner_gizi import Makanan, cari_makanan
+
+
+MODEL_DEFAULT = "claude-sonnet-4-5-20250929"
+BATAS_UKURAN_FOTO = 5 * 1024 * 1024
+TIPE_MEDIA = {
+    "JPEG": "image/jpeg",
+    "PNG": "image/png",
+    "WEBP": "image/webp",
+}
+
+
+class AnalisisError(Exception):
+    """Kesalahan yang aman ditampilkan oleh aplikasi Streamlit."""
+
+
+@dataclass
+class ItemFoto:
+    nama: str
+    gram: float
+    dari_database: bool
+    keyakinan: str
+    makanan: Makanan
+
+
+def _siapkan_gambar(data_foto: bytes) -> tuple[str, str]:
+    if not isinstance(data_foto, (bytes, bytearray)) or not data_foto:
+        raise AnalisisError("File foto kosong atau tidak valid.")
+
+    if len(data_foto) > BATAS_UKURAN_FOTO:
+        raise AnalisisError("Ukuran foto terlalu besar. Gunakan foto maksimal 5 MB.")
+
+    try:
+        gambar = Image.open(io.BytesIO(data_foto))
+        gambar.load()
+    except (UnidentifiedImageError, OSError, ValueError):
+        raise AnalisisError("Foto tidak dapat dibaca. Gunakan JPG, PNG, atau WEBP.")
+
+    fmt = (gambar.format or "").upper()
+    if fmt not in TIPE_MEDIA:
+        raise AnalisisError("Format foto harus JPG, PNG, atau WEBP.")
+
+    # Konversi ke RGB agar kompatibel dengan API; PNG tetap dipertahankan
+    # bila memiliki transparansi.
+    if fmt == "JPEG":
+        gambar = gambar.convert("RGB")
+    elif fmt == "WEBP":
+        gambar = gambar.convert("RGB")
+
+    buffer = io.BytesIO()
+    gambar.save(buffer, format=fmt, quality=90 if fmt == "JPEG" else None)
+    hasil = buffer.getvalue()
+    return base64.b64encode(hasil).decode("ascii"), TIPE_MEDIA[fmt]
+
+
+def _ambil_json(teks: str) -> dict:
+    """Ambil objek JSON walau model menyertakan pagar markdown."""
+    teks = teks.strip()
+    teks = re.sub(r"^```(?:json)?\s*", "", teks, flags=re.IGNORECASE)
+    teks = re.sub(r"\s*```$", "", teks)
+    try:
+        hasil = json.loads(teks)
+    except json.JSONDecodeError:
+        awal, akhir = teks.find("{"), teks.rfind("}")
+        if awal < 0 or akhir <= awal:
+            raise AnalisisError("AI memberikan jawaban yang tidak dapat dibaca. Coba foto lain.")
+        try:
+            hasil = json.loads(teks[awal:akhir + 1])
+        except json.JSONDecodeError:
+            raise AnalisisError("Format hasil analisis AI tidak valid.")
+    if not isinstance(hasil, dict):
+        raise AnalisisError("Format hasil analisis AI tidak valid.")
+    return hasil
+
+
+def _angka_gram(nilai, default: float = 100.0) -> float:
+    try:
+        angka = float(nilai)
+    except (TypeError, ValueError):
+        angka = default
+    if angka <= 0:
+        angka = default
+    return min(max(angka, 1.0), 3000.0)
+
+
+def _cocokkan_makanan(nama: str) -> tuple[Makanan, bool]:
+    """Cari padanan di database lokal; jika tidak ada, tandai sebagai estimasi AI."""
+    kandidat = cari_makanan(nama, 1)
+    if kandidat:
+        return kandidat[0], True
+
+    # Item di luar database tetap bisa dihitung secara kasar. Angka ini
+    # sengaja diberi label estimasi, bukan dianggap data terverifikasi.
+    return Makanan(
+        nama=nama.strip().lower(),
+        kalori=0.0,
+        protein=0.0,
+        karbo=0.0,
+        lemak=0.0,
+        serat=0.0,
+        gula=0.0,
+    ), False
+
+
+def analisis_foto(data_foto: bytes, api_key: str, model: str = MODEL_DEFAULT) -> Tuple[List[ItemFoto], str]:
+    """Kenali makanan pada foto dan estimasikan porsi.
+
+    Returns:
+        (daftar_item, catatan_ai)
+
+    Setiap ItemFoto memiliki nama, gram, dari_database, keyakinan, dan
+    makanan (objek Makanan yang dipakai oleh scanner_gizi.py).
+    """
+    if not api_key or not str(api_key).strip():
+        raise AnalisisError("API key Anthropic belum diisi.")
+
+    try:
+        import anthropic
+    except ImportError:
+        raise AnalisisError("Paket anthropic belum terpasang. Jalankan: pip install anthropic")
+
+    gambar_b64, media_type = _siapkan_gambar(data_foto)
+    instruksi = """
+Analisis foto makanan ini untuk aplikasi pencatat gizi.
+Identifikasi hanya makanan/minuman yang benar-benar terlihat. Jangan menebak
+bahan yang tidak tampak. Perkirakan berat bagian yang dapat dimakan dalam gram.
+Jika jenis atau porsinya tidak pasti, jelaskan dalam catatan dan turunkan
+tingkat keyakinan. Jangan memberikan diagnosis atau klaim kesehatan.
+
+Balas HANYA dengan JSON valid dengan bentuk:
+{
+  "items": [
+    {"nama": "nama makanan umum dalam bahasa Indonesia", "gram": 150,
+     "keyakinan": "tinggi"}
+  ],
+  "catatan": "catatan singkat tentang ketidakpastian, atau string kosong"
+}
+Nilai keyakinan hanya: "tinggi", "sedang", atau "rendah".
+Jika tidak ada makanan yang dapat dikenali, gunakan items: [].
+"""
+    try:
+        client = anthropic.Anthropic(api_key=str(api_key).strip())
+        respons = client.messages.create(
+            model=(str(model).strip() or MODEL_DEFAULT),
+            max_tokens=1200,
+            temperature=0,
+            messages=[{
+                "role": "user",
+                "content": [
+                    {"type": "image", "source": {
+                        "type": "base64", "media_type": media_type, "data": gambar_b64
+                    }},
+                    {"type": "text", "text": instruksi},
+                ],
+            }],
+        )
+    except anthropic.AuthenticationError:
+        raise AnalisisError("API key Anthropic tidak valid. Periksa kembali API key Anda.")
+    except anthropic.RateLimitError:
+        raise AnalisisError("Batas penggunaan API tercapai. Coba lagi beberapa saat.")
+    except anthropic.APIConnectionError:
+        raise AnalisisError("Tidak dapat terhubung ke layanan AI. Periksa koneksi internet.")
+    except anthropic.APIStatusError as err:
+        raise AnalisisError(f"Layanan Anthropic mengembalikan kesalahan ({err.status_code}).")
+    except Exception as err:
+        raise AnalisisError(f"Analisis foto gagal: {err}")
+
+    bagian_teks = [
+        bagian.text for bagian in getattr(respons, "content", [])
+        if getattr(bagian, "type", None) == "text"
+    ]
+    if not bagian_teks:
+        raise AnalisisError("AI tidak mengembalikan hasil teks.")
+
+    hasil = _ambil_json("\n".join(bagian_teks))
+    data_items = hasil.get("items", [])
+    if not isinstance(data_items, list):
+        raise AnalisisError("Daftar makanan dari AI tidak valid.")
+
+    items: List[ItemFoto] = []
+    for data in data_items[:30]:
+        if not isinstance(data, dict):
+            continue
+        nama = str(data.get("nama", "")).strip()
+        if not nama:
+            continue
+        gram = _angka_gram(data.get("gram", 100))
+        keyakinan = str(data.get("keyakinan", "sedang")).lower()
+        if keyakinan not in {"tinggi", "sedang", "rendah"}:
+            keyakinan = "sedang"
+        makanan, dari_database = _cocokkan_makanan(nama)
+        items.append(ItemFoto(
+            nama=makanan.nama,
+            gram=gram,
+            dari_database=dari_database,
+            keyakinan=keyakinan,
+            makanan=makanan,
+        ))
+
+    catatan = str(hasil.get("catatan", "")).strip()
+    if any(not item.dari_database for item in items):
+        tambahan = "Sebagian makanan tidak ditemukan di database lokal; nilai gizinya belum tersedia dan dapat tampil sebagai nol."
+        catatan = f"{catatan} {tambahan}".strip()
+
+    return items, catatan
