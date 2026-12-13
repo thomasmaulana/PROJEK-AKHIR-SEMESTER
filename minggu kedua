@@ -1,0 +1,573 @@
+import json
+import os
+import tempfile
+from dataclasses import asdict
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import pandas as pd
+import streamlit as st
+
+from scanner_gizi import (
+    DATABASE,
+    KEBUTUHAN_HARIAN,
+    ItemPorsi,
+    Makanan,
+    Nutrisi,
+    cari_barcode,
+    cari_makanan,
+    catatan_sehat,
+    decode_barcode_gambar,
+    hitung_nutrisi,
+    muat_riwayat,
+    normalisasi,
+    persen_kalori_makro,
+    simpan_riwayat,
+    total_nutrisi,
+)
+
+from analisis_foto import MODEL_DEFAULT, AnalisisError, ItemFoto, analisis_foto
+
+DATA_DIR = Path(__file__).resolve().parent / "data"
+DATA_DIR.mkdir(exist_ok=True)
+
+st.set_page_config(
+    page_title="Scanner Gizi",
+    page_icon="🥗",
+    layout="centered",
+    initial_sidebar_state="collapsed",
+)
+
+# ---------------------------------------------------------------------------
+# STATE
+# ---------------------------------------------------------------------------
+
+
+def siapkan_state() -> None:
+    """Nilai awal session_state (per pengunjung)."""
+    st.session_state.setdefault("daftar", [])  # List[ItemPorsi]
+    st.session_state.setdefault("kustom", {})  # nama -> Makanan
+    st.session_state.setdefault("produk_barcode", None)  # dict hasil barcode
+    st.session_state.setdefault("hasil_foto", None)  # hasil analisis foto AI
+
+
+# ---------------------------------------------------------------------------
+# FUNGSI BANTU
+# ---------------------------------------------------------------------------
+
+
+def cari_semua(kueri: str, batas: int = 8) -> List[Makanan]:
+    """Gabungkan makanan kustom milik pengguna dengan hasil database."""
+    q = normalisasi(kueri)
+    if not q:
+        return []
+    hasil: List[Makanan] = [m for n, m in st.session_state.kustom.items() if q in n]
+    for m in cari_makanan(kueri, batas):
+        if all(m.nama != h.nama for h in hasil):
+            hasil.append(m)
+    return hasil[:batas]
+
+
+def target_harian(kalori: float) -> Dict[str, float]:
+    """Skalakan kebutuhan harian acuan sesuai target kalori pengguna."""
+    faktor = kalori / KEBUTUHAN_HARIAN["kalori"]
+    return {k: v * faktor for k, v in KEBUTUHAN_HARIAN.items()}
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def _lookup_barcode(kode: str) -> Optional[dict]:
+    """Cari produk di Open Food Facts (di-cache 1 jam agar tidak berulang)."""
+    makanan = cari_barcode(kode)
+    return asdict(makanan) if makanan else None
+
+
+def baca_kode_dari_berkas(berkas) -> Optional[str]:
+    """Simpan foto sementara lalu baca barcode-nya."""
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".png") as tmp:
+        tmp.write(berkas.getvalue())
+        path = tmp.name
+    try:
+        return decode_barcode_gambar(path)
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def hanya_angka(teks: str) -> str:
+    return "".join(ch for ch in teks if ch.isdigit())
+
+
+def tambah_item(makanan: Makanan, gram: float) -> None:
+    st.session_state.daftar.append(ItemPorsi(makanan, float(gram)))
+
+
+def hapus_item(indeks: int) -> None:
+    daftar = st.session_state.daftar
+    if 0 <= indeks < len(daftar):
+        daftar.pop(indeks)
+
+
+def kosongkan_daftar() -> None:
+    st.session_state.daftar.clear()
+
+
+def tabel_item(daftar: List[ItemPorsi]) -> pd.DataFrame:
+    baris = []
+    for it in daftar:
+        n = it.nutrisi()
+        baris.append(
+            {
+                "Makanan": it.makanan.nama.title(),
+                "Gram": round(it.gram, 1),
+                "Kalori (kkal)": round(n.kalori, 1),
+                "Protein (g)": round(n.protein, 1),
+                "Karbo (g)": round(n.karbo, 1),
+                "Lemak (g)": round(n.lemak, 1),
+                "Serat (g)": round(n.serat, 1),
+                "Gula (g)": round(n.gula, 1),
+            }
+        )
+    return pd.DataFrame(baris)
+
+
+
+
+def kartu_nutrisi(n: Nutrisi, judul: str = "") -> None:
+    """Empat angka utama + serat dan gula."""
+    if judul:
+        st.markdown(f"**{judul}**")
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Kalori", f"{n.kalori:.0f}", "kkal", delta_color="off")
+    k2.metric("Protein", f"{n.protein:.1f}", "gram", delta_color="off")
+    k3.metric("Karbo", f"{n.karbo:.1f}", "gram", delta_color="off")
+    k4.metric("Lemak", f"{n.lemak:.1f}", "gram", delta_color="off")
+    s1, s2 = st.columns(2)
+    s1.metric("Serat", f"{n.serat:.1f} g")
+    s2.metric("Gula", f"{n.gula:.1f} g")
+
+
+def bar_kebutuhan(n: Nutrisi, target: Dict[str, float]) -> None:
+    """Progress terhadap kebutuhan harian."""
+    baris = [
+        ("Kalori", n.kalori, target["kalori"], "kkal"),
+        ("Protein", n.protein, target["protein"], "g"),
+        ("Karbohidrat", n.karbo, target["karbo"], "g"),
+        ("Lemak", n.lemak, target["lemak"], "g"),
+        ("Serat", n.serat, target["serat"], "g"),
+        ("Gula (batas maks.)", n.gula, target["gula"], "g"),
+    ]
+    for label, nilai, tujuan, satuan in baris:
+        persen = nilai / tujuan if tujuan else 0.0
+        st.caption(f"{label}: {nilai:.1f} / {tujuan:.0f} {satuan} ({persen * 100:.0f}%)")
+        st.progress(min(max(persen, 0.0), 1.0))
+
+
+def grafik_makro(n: Nutrisi) -> None:
+    m = persen_kalori_makro(n)
+    df = pd.DataFrame(
+        {"Persen kalori (%)": [m["protein"], m["karbo"], m["lemak"]]},
+        index=["Protein", "Karbohidrat", "Lemak"],
+    )
+    st.bar_chart(df)
+
+
+def peringatan_bawah() -> None:
+    st.caption(
+        "Nilai gizi berupa perkiraan umum dan bukan pengganti saran ahli gizi "
+        "atau dokter."
+    )
+
+
+
+
+def tab_cari() -> None:
+    st.subheader("Cari makanan")
+    kueri = st.text_input(
+        "Nama makanan",
+        placeholder="contoh: nasi goreng, tempe, apel",
+        key="kueri_cari",
+    )
+    hasil = cari_semua(kueri) if kueri.strip() else []
+
+    if kueri.strip() and not hasil:
+        st.warning("Makanan tidak ditemukan. Coba kata lain atau tambahkan sebagai makanan kustom.")
+
+    if hasil:
+        pilihan = {f"{m.nama.title()} ({m.kalori:.0f} kkal/100 g)": m for m in hasil}
+        label = st.selectbox("Hasil pencarian", list(pilihan), key="pilih_hasil")
+        makanan = pilihan[label]
+        gram = st.number_input(
+            "Berat (gram)",
+            min_value=1.0,
+            max_value=5000.0,
+            value=100.0,
+            step=10.0,
+            key="gram_cari",
+        )
+        kartu_nutrisi(hitung_nutrisi(makanan, gram), f"{makanan.nama.title()} - {gram:.0f} g")
+        if st.button("➕ Tambah ke daftar", key="btn_tambah_cari", use_container_width=True):
+            tambah_item(makanan, gram)
+            st.success(f"{makanan.nama.title()} ({gram:.0f} g) ditambahkan.")
+
+    with st.expander("Tambah makanan kustom"):
+        st.caption("Isi nilai gizi per 100 gram (lihat label kemasan).")
+        with st.form("form_kustom", clear_on_submit=True):
+            nama = st.text_input("Nama makanan")
+            c1, c2 = st.columns(2)
+            kalori = c1.number_input("Kalori (kkal)", min_value=0.0, step=1.0)
+            protein = c2.number_input("Protein (g)", min_value=0.0, step=0.1)
+            c3, c4 = st.columns(2)
+            karbo = c3.number_input("Karbohidrat (g)", min_value=0.0, step=0.1)
+            lemak = c4.number_input("Lemak (g)", min_value=0.0, step=0.1)
+            c5, c6 = st.columns(2)
+            serat = c5.number_input("Serat (g)", min_value=0.0, step=0.1)
+            gula = c6.number_input("Gula (g)", min_value=0.0, step=0.1)
+            kirim = st.form_submit_button("Simpan makanan")
+        if kirim:
+            kunci = normalisasi(nama)
+            if not kunci:
+                st.error("Nama makanan tidak boleh kosong.")
+            else:
+                st.session_state.kustom[kunci] = Makanan(
+                    kunci, kalori, protein, karbo, lemak, serat, gula
+                )
+                st.success(f"'{kunci.title()}' tersimpan. Cari namanya untuk menambahkannya.")
+
+    with st.expander(f"Lihat database ({len(DATABASE)} makanan)"):
+        df = pd.DataFrame(
+            [
+                {
+                    "Makanan": m.nama.title(),
+                    "kkal": m.kalori,
+                    "Protein": m.protein,
+                    "Karbo": m.karbo,
+                    "Lemak": m.lemak,
+                }
+                for m in sorted(DATABASE.values(), key=lambda x: x.nama)
+            ]
+        )
+        st.dataframe(df, hide_index=True, use_container_width=True)
+        st.caption("Semua nilai per 100 gram.")
+
+
+
+
+def tab_barcode() -> None:
+    st.subheader("Scan barcode kemasan")
+    st.caption("Data produk diambil dari Open Food Facts (butuh internet).")
+
+    kode_manual = st.text_input("Ketik kode barcode", max_chars=20, key="kode_manual")
+    cari_klik = st.button("🔍 Cari produk", key="btn_cari_barcode")
+
+    with st.expander("Scan dengan kamera atau foto"):
+        foto = st.camera_input("Arahkan kamera ke barcode")
+        unggah = st.file_uploader("Atau unggah foto barcode", type=["png", "jpg", "jpeg"])
+        sumber = foto or unggah
+
+    kode: Optional[str] = None
+    if sumber is not None:
+        kode = baca_kode_dari_berkas(sumber)
+        if kode:
+            st.info(f"Barcode terbaca: {kode}")
+        else:
+            st.warning(
+                "Barcode tidak terbaca. Dekatkan, beri cahaya cukup, atau ketik kodenya manual."
+            )
+    elif cari_klik:
+        kode = hanya_angka(kode_manual)
+        if not kode:
+            st.warning("Isi kode barcode terlebih dahulu.")
+            kode = None
+
+    if kode:
+        try:
+            with st.spinner("Mencari produk..."):
+                data = _lookup_barcode(kode)
+        except ConnectionError as err:
+            st.error(str(err))
+        except ValueError as err:
+            st.error(str(err))
+        else:
+            if data is None:
+                st.warning("Produk tidak ditemukan di Open Food Facts.")
+            else:
+                st.session_state.produk_barcode = data
+
+    data = st.session_state.produk_barcode
+    if data:
+        produk = Makanan(**data)
+        st.success(f"Produk: {produk.nama}")
+        gram = st.number_input(
+            "Berat yang dimakan (gram)",
+            min_value=1.0,
+            max_value=5000.0,
+            value=100.0,
+            step=10.0,
+            key="gram_barcode",
+        )
+        kartu_nutrisi(hitung_nutrisi(produk, gram), f"{gram:.0f} g")
+        if produk.kalori == 0 and produk.protein == 0 and produk.karbo == 0 and produk.lemak == 0:
+            st.warning("Data gizi produk ini kosong di Open Food Facts. Hasil mungkin tidak akurat.")
+        if st.button("➕ Tambah ke daftar", key="btn_tambah_barcode", use_container_width=True):
+            tambah_item(produk, gram)
+            st.success("Produk ditambahkan ke daftar.")
+
+
+# ---------------------------------------------------------------------------
+# TAB 3: RINGKASAN
+# ---------------------------------------------------------------------------
+
+
+def tab_ringkasan(target: Dict[str, float]) -> None:
+    st.subheader("Ringkasan makan")
+    daftar: List[ItemPorsi] = st.session_state.daftar
+
+    if not daftar:
+        st.info("Belum ada makanan. Tambahkan lewat tab Cari atau Barcode.")
+        return
+
+    st.markdown("**Daftar makanan**")
+    for i, it in enumerate(daftar):
+        n = it.nutrisi()
+        kolom = st.columns([5, 2, 1])
+        kolom[0].write(f"{it.makanan.nama.title()} ({it.gram:.0f} g)")
+        kolom[1].write(f"{n.kalori:.0f} kkal")
+        kolom[2].button("🗑", key=f"hapus_{i}", on_click=hapus_item, args=(i,))
+
+    total = total_nutrisi(daftar)
+    st.divider()
+    kartu_nutrisi(total, "Total nutrisi")
+
+    st.markdown("**Komposisi kalori**")
+    grafik_makro(total)
+
+    st.markdown("**Terhadap kebutuhan harian**")
+    bar_kebutuhan(total, target)
+
+    st.markdown("**Catatan**")
+    for c in catatan_sehat(total):
+        st.write(f"- {c}")
+
+    with st.expander("Tabel rinci"):
+        st.dataframe(tabel_item(daftar), hide_index=True, use_container_width=True)
+
+    a, b, c = st.columns(3)
+    if a.button("💾 Simpan", use_container_width=True):
+        simpan_riwayat(daftar, str(DATA_DIR))
+        st.success("Tersimpan ke riwayat.")
+    b.download_button(
+        "⬇ CSV",
+        data=tabel_item(daftar).to_csv(index=False).encode("utf-8"),
+        file_name="makanan.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+    c.button("Reset", on_click=kosongkan_daftar, use_container_width=True)
+    peringatan_bawah()
+
+
+
+
+def tab_riwayat() -> None:
+    st.subheader("Riwayat")
+    riwayat = muat_riwayat(str(DATA_DIR))
+    if not riwayat:
+        st.info("Riwayat masih kosong. Simpan dulu dari tab Ringkasan.")
+        return
+
+    baris = []
+    for r in riwayat:
+        t = r.get("total", {})
+        baris.append(
+            {
+                "Waktu": r.get("waktu", "?"),
+                "Item": len(r.get("item", [])),
+                "Kalori": round(t.get("kalori", 0), 0),
+                "Protein": round(t.get("protein", 0), 1),
+                "Karbo": round(t.get("karbo", 0), 1),
+                "Lemak": round(t.get("lemak", 0), 1),
+            }
+        )
+    df = pd.DataFrame(baris).iloc[::-1].reset_index(drop=True)
+    st.dataframe(df, hide_index=True, use_container_width=True)
+
+    kalori = pd.DataFrame({"Kalori": [b["Kalori"] for b in baris]})
+    st.line_chart(kalori)
+
+    st.download_button(
+        "⬇ Unduh riwayat (JSON)",
+        data=json.dumps(riwayat, ensure_ascii=False, indent=2).encode("utf-8"),
+        file_name="riwayat_makanan.json",
+        mime="application/json",
+    )
+    st.caption(
+        "Riwayat disimpan di folder 'data' pada server. Di hosting gratis, "
+        "file bisa hilang saat aplikasi di-restart."
+    )
+
+
+
+
+def ambil_api_key() -> str:
+    """Urutan: kolom di sidebar -> st.secrets -> environment variable."""
+    kunci = str(st.session_state.get("api_key_input", "")).strip()
+    if kunci:
+        return kunci
+    try:
+        kunci = str(st.secrets.get("ANTHROPIC_API_KEY", "")).strip()
+    except Exception:
+        kunci = ""
+    return kunci or os.environ.get("ANTHROPIC_API_KEY", "").strip()
+
+
+def tab_foto() -> None:
+    st.subheader("Foto makanan")
+    st.caption(
+        "Foto makanan Anda (atau daftar menu), AI akan mengenali isinya, "
+        "memperkirakan berat porsi, lalu menghitung gizinya."
+    )
+
+    pakai_kamera = st.toggle("Pakai kamera", key="toggle_kamera_foto")
+    if pakai_kamera:
+        sumber = st.camera_input("Ambil foto makanan", key="kamera_foto")
+    else:
+        sumber = st.file_uploader(
+            "Pilih atau ambil foto makanan",
+            type=["png", "jpg", "jpeg", "webp"],
+            key="unggah_foto",
+        )
+
+    if sumber is None:
+        st.info("Tips: foto dari atas, cahaya cukup, dan seluruh makanan terlihat.")
+    else:
+        st.image(sumber.getvalue())
+        api_key = ambil_api_key()
+        if not api_key:
+            st.warning("Isi API key di sidebar (tombol >> kiri atas) untuk memakai fitur ini.")
+        if st.button(
+            "🔍 Analisis foto",
+            key="btn_analisis_foto",
+            disabled=not api_key,
+            use_container_width=True,
+        ):
+            model = str(st.session_state.get("model_ai", MODEL_DEFAULT)).strip() or MODEL_DEFAULT
+            try:
+                with st.spinner("AI sedang menganalisis foto..."):
+                    items, catatan = analisis_foto(sumber.getvalue(), api_key, model)
+            except AnalisisError as err:
+                st.error(str(err))
+            else:
+                st.session_state.hasil_foto = {"items": items, "catatan": catatan}
+
+    hasil = st.session_state.get("hasil_foto")
+    if not hasil:
+        return
+
+    items: List[ItemFoto] = hasil["items"]
+    st.divider()
+    if not items:
+        st.warning(hasil["catatan"] or "Tidak ada makanan yang terdeteksi. Coba foto lain.")
+        return
+
+    st.markdown("**Hasil deteksi** (ubah berat jika perlu, hilangkan centang untuk membuang)")
+    df = pd.DataFrame(
+        {
+            "Pakai": [True] * len(items),
+            "Makanan": [i.nama.title() for i in items],
+            "Gram": [round(i.gram, 0) for i in items],
+            "Sumber gizi": ["Database" if i.dari_database else "Perkiraan AI" for i in items],
+            "Keyakinan": [i.keyakinan.title() for i in items],
+        }
+    )
+    editan = st.data_editor(
+        df,
+        hide_index=True,
+        use_container_width=True,
+        disabled=["Makanan", "Sumber gizi", "Keyakinan"],
+        column_config={
+            "Gram": st.column_config.NumberColumn(min_value=1, max_value=3000, step=10),
+        },
+        key="editor_foto",
+    )
+
+    terpilih: List[ItemPorsi] = []
+    for indeks, baris in editan.iterrows():
+        gram = float(baris["Gram"]) if pd.notna(baris["Gram"]) else 0.0
+        if baris["Pakai"] and gram > 0:
+            terpilih.append(ItemPorsi(items[indeks].makanan, gram))
+
+    if terpilih:
+        kartu_nutrisi(total_nutrisi(terpilih), "Perkiraan total dari foto ini")
+    if hasil["catatan"]:
+        st.caption(f"Catatan AI: {hasil['catatan']}")
+    if any(not i.dari_database for i in items):
+        st.caption("Item 'Perkiraan AI' tidak ada di database, nilai gizinya hanya taksiran.")
+
+    k1, k2 = st.columns(2)
+    if k1.button("➕ Tambah ke daftar", key="btn_tambah_foto", use_container_width=True):
+        if terpilih:
+            st.session_state.daftar.extend(terpilih)
+            st.session_state.hasil_foto = None
+            st.success(f"{len(terpilih)} makanan ditambahkan. Lihat di tab Ringkasan.")
+            st.rerun()
+        else:
+            st.warning("Tidak ada item yang dipilih.")
+    if k2.button("Buang hasil", key="btn_buang_foto", use_container_width=True):
+        st.session_state.hasil_foto = None
+        st.rerun()
+    peringatan_bawah()
+
+
+def sidebar() -> Dict[str, float]:
+    with st.sidebar:
+        st.header("Pengaturan")
+        kalori = st.number_input(
+            "Target kalori harian (kkal)",
+            min_value=1000,
+            max_value=5000,
+            value=int(KEBUTUHAN_HARIAN["kalori"]),
+            step=50,
+        )
+        st.caption(
+            "Target protein, karbo, lemak, serat dan gula ikut menyesuaikan dari "
+            "acuan 2000 kkal."
+        )
+        st.divider()
+        st.divider()
+        st.subheader("Analisis foto (AI)")
+        st.text_input(
+            "API key Anthropic",
+            type="password",
+            key="api_key_input",
+            help="Dibuat di console.anthropic.com. Tidak disimpan ke file.",
+        )
+        st.text_input("Model", value=MODEL_DEFAULT, key="model_ai")
+        st.caption("Pemakaian API berbayar per foto (biasanya sangat kecil).")
+        st.divider()
+        st.caption(f"Database: {len(DATABASE)} makanan + {len(st.session_state.kustom)} kustom")
+    return target_harian(float(kalori))
+
+
+def main() -> None:
+    siapkan_state()
+    target = sidebar()
+
+    st.title("🥗 Scanner Gizi")
+    st.caption("Hitung kalori, protein, karbohidrat, dan lemak makanan Anda.")
+
+    t0, t1, t2, t3, t4 = st.tabs(["Foto", "Cari", "Barcode", "Ringkasan", "Riwayat"])
+    with t0:
+        tab_foto()
+    with t1:
+        tab_cari()
+    with t2:
+        tab_barcode()
+    with t3:
+        tab_ringkasan(target)
+    with t4:
+        tab_riwayat()
+
+
+main()
